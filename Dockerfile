@@ -1,42 +1,49 @@
-FROM python:3.12.11-slim-bookworm AS build
-
-ENV PYTHONDONTWRITEBYTECODE=1
-ENV PYTHONUNBUFFERED=1
-ENV SET_CONTAINER_TIMEZONE=true
-ENV CONTAINER_TIMEZONE=Asia/Shanghai
-ENV TZ=Asia/Shanghai 
-
+# Multi-arch image: linux/amd64 + linux/arm64 (Playwright ships Chromium for both).
+# Build & push a manifest list:
+#   docker buildx build --platform linux/amd64,linux/arm64 \
+#     -t <registry>/dakar/web_screen:<version> --push .
+#
+# The base image is multi-arch, every package below is available on both arches,
+# and Chromium comes from Playwright itself instead of the distro package, so the
+# same Dockerfile works on x86 and arm64.
+FROM python:3.12.11-slim-bookworm
 
 ARG TARGETARCH
 ARG VERSION
-ENV VERSION=${VERSION}
-ENV PYTHON_IN_DOCKER='PYTHON_IN_DOCKER'
+ARG DEBIAN_FRONTEND=noninteractive
 
-COPY scripts/* /app/
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHON_IN_DOCKER=PYTHON_IN_DOCKER \
+    LANG=C.UTF-8 \
+    TZ=Asia/Shanghai \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    VERSION=${VERSION}
+
 WORKDIR /app
 
-RUN apt-get --allow-releaseinfo-change update \
-    && apt-get install -y --no-install-recommends jq chromium chromium-driver fonts-noto-cjk tzdata \
+# fonts-wqy-zenhei covers CJK in ~15MB; fonts-noto-cjk would add ~250MB.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tzdata fonts-wqy-zenhei \
     && ln -snf /usr/share/zoneinfo/$TZ /etc/localtime \
     && echo $TZ > /etc/timezone \
-    && dpkg-reconfigure --frontend noninteractive tzdata \
-    && rm -rf /var/lib/apt/lists/*  \
-    && apt-get clean
+    && rm -rf /var/lib/apt/lists/*
 
-COPY ./requirements.txt /tmp/requirements.txt
+COPY requirements.txt /tmp/requirements.txt
 
-RUN mkdir /data \
-    && cd /tmp \
-    && python3 -m pip install --upgrade pip \
+# Playwright's own Chromium (+ the system libs it needs via --with-deps) keeps the
+# browser in lock-step with the pinned Python package on every architecture.
+# --only-shell installs just chromium-headless-shell (~320MB instead of ~930MB);
+# web_capture.py always launches headless, so the full browser is never used.
+RUN mkdir -p /data /ms-playwright \
     && PIP_ROOT_USER_ACTION=ignore pip install \
-    --disable-pip-version-check \
-    --no-cache-dir \
-    -r requirements.txt \
-    && rm -rf /tmp/* \
-    && pip cache purge \
-    && rm -rf /var/lib/apt/lists/* \
-    && rm -rf /var/log/*
+        --no-cache-dir \
+        --no-compile \
+        --disable-pip-version-check \
+        -r /tmp/requirements.txt \
+    && python -m playwright install --with-deps --only-shell chromium \
+    && rm -rf /tmp/* /root/.cache /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/*
 
-ENV LANG=C.UTF-8
+COPY scripts/*.py /app/
 
-CMD ["python3","main.py"]
+CMD ["python3", "main.py"]

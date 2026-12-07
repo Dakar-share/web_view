@@ -1,11 +1,17 @@
-import multiprocessing
-import time
 import argparse
+import copy
+import json
+import multiprocessing
+import os
+import sys
+import time
+
 from mqtt_msg import mqtt_worker
 from web_capture import capture_webpage
-import sys
-import os
-import json
+
+_ENV_LOADED = False
+_RUNNING_AS_ADDON = False
+
 
 def parse_opt(known=False):
     parser = argparse.ArgumentParser()
@@ -42,90 +48,130 @@ def parse_opt(known=False):
     parser.add_argument('--multicas_udp_port', type=int, default=62328, help='multicas udp port')
     return parser.parse_known_args()[0] if known else parser.parse_args()
 
-def init_opt_by_docker_env(opt,screen_num):
+
+def _load_runtime_env():
+    """Load .env / Home Assistant options.json once."""
+    global _ENV_LOADED, _RUNNING_AS_ADDON
+    if _ENV_LOADED:
+        return
+    _ENV_LOADED = True
+
     if 'PYTHON_IN_DOCKER' not in os.environ:
-        # 读取 .env 文件
         import dotenv
         dotenv.load_dotenv(verbose=True)
+
     if os.path.isfile('/data/options.json'):
         with open('/data/options.json') as f:
             options = json.load(f)
-        try:
-            for key, value in options.items():
+        for key, value in options.items():
+            if value is not None:
                 os.environ[key] = str(value)
-            print(f"当前以Homeassistant Add-on 形式运行.")
-        except Exception as e:
-            print(f"Failing to read the options.json file, the program will exit with an error message: {e}.")
-            sys.exit()
-    try:
-        opt.mqtt_broker = os.getenv("MQTT_BROKER")
-        opt.mqtt_port = int(os.getenv("MQTT_PORT"))
-        opt.mqtt_usrname = os.getenv("MQTT_USRNAME")
-        opt.mqtt_password = os.getenv("MQTT_PASSWD")
-        opt.viewport_width = int(os.getenv("WEB%d_VIEW_WIDTH"%screen_num))
-        opt.viewport_height = int(os.getenv("WEB%d_VIEW_HEIGHT"%screen_num))
-        opt.url = os.getenv("SCREEN%d_URL"%screen_num)
-        opt.touch_width = int(os.getenv("SCREEN%d_WIDTH"%screen_num))
-        opt.touch_height = int(os.getenv("SCREEN%d_HEIGHT"%screen_num))
-        opt.viewport_usrname = os.getenv("SCREEN%d_USRNAME"%screen_num)
-        opt.viewport_password = os.getenv("SCREEN%d_PASSWD"%screen_num)
-        opt.mqtt_send_screen_topic = os.getenv("SCREEN%d_SEND_TOPIC"%screen_num)
-        opt.mqtt_recv_ctrl_topic = os.getenv("SCREEN%d_RCV_TOPIC"%screen_num)
-        opt.send_hz = int(os.getenv("SCREEN%d_DUMP_HZ"%screen_num))
-        opt.send_buffer = int(os.getenv("SCREEN%d_SEND_BUFFER"%screen_num))
-        opt.img_qualty = int(os.getenv("SCREEN%d_JPEG_QUALITY"%screen_num))
+        _RUNNING_AS_ADDON = True
+        print("当前以Homeassistant Add-on 形式运行.")
 
-        print(f"The current run runs as a docker image. send buffer is:%d img_qualty: ",opt.send_buffer,opt.img_qualty)
-    except Exception as e:
-        print(f"Failing to read the .env file, the program will exit with an error message: {e}.")
-        sys.exit()
-def get_max_url_config():
-    max_url_num=1
-    if 'PYTHON_IN_DOCKER' not in os.environ:
-        # 读取 .env 文件
-        import dotenv
-        dotenv.load_dotenv(verbose=True)
-    try:
-        for i in range(1,6):
-            url = os.getenv("SCREEN%d_URL" % i)
-            print(url)
-            if url !="" and url != None:
-                max_url_num = max_url_num + 1
-    except:
-        print(f"Failing to read the .env file, the program will exit with an error message: {e}.")
-        sys.exit()
-    return max_url_num
 
-if __name__ == '__main__':
-    jobs = []
+def _env_str(name, default=""):
+    value = os.getenv(name)
+    if value is None:
+        return default
+    value = value.strip()
+    return value if value else default
+
+
+def _env_int(name, default):
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        return default
+
+
+def init_opt_by_docker_env(opt, screen_num):
+    _load_runtime_env()
+
+    opt.mqtt_broker = _env_str("MQTT_BROKER", opt.mqtt_broker)
+    opt.mqtt_port = _env_int("MQTT_PORT", opt.mqtt_port)
+    opt.mqtt_usrname = _env_str("MQTT_USRNAME", "")
+    opt.mqtt_password = _env_str("MQTT_PASSWD", "")
+    opt.viewport_width = _env_int("WEB%d_VIEW_WIDTH" % screen_num, opt.viewport_width)
+    opt.viewport_height = _env_int("WEB%d_VIEW_HEIGHT" % screen_num, opt.viewport_height)
+    opt.url = _env_str("SCREEN%d_URL" % screen_num, opt.url)
+    opt.touch_width = _env_int("SCREEN%d_WIDTH" % screen_num, opt.touch_width)
+    opt.touch_height = _env_int("SCREEN%d_HEIGHT" % screen_num, opt.touch_height)
+    opt.viewport_usrname = _env_str("SCREEN%d_USRNAME" % screen_num, "")
+    opt.viewport_password = _env_str("SCREEN%d_PASSWD" % screen_num, "")
+    opt.mqtt_send_screen_topic = _env_str("SCREEN%d_SEND_TOPIC" % screen_num, opt.mqtt_send_screen_topic)
+    opt.mqtt_recv_ctrl_topic = _env_str("SCREEN%d_RCV_TOPIC" % screen_num, opt.mqtt_recv_ctrl_topic)
+    opt.send_hz = _env_int("SCREEN%d_DUMP_HZ" % screen_num, opt.send_hz)
+    opt.send_buffer = _env_int("SCREEN%d_SEND_BUFFER" % screen_num, opt.send_buffer)
+    opt.img_qualty = _env_int("SCREEN%d_JPEG_QUALITY" % screen_num, opt.img_qualty)
+
+    print("screen%d: %s %dx%d -> %dx%d @%dHz, jpeg q=%d, chunk=%d" % (
+        screen_num, opt.url, opt.viewport_width, opt.viewport_height,
+        opt.touch_width, opt.touch_height, opt.send_hz, opt.img_qualty, opt.send_buffer))
+
+
+def get_enabled_screens():
+    """Return the configured 1-based screen indexes (empty means CLI mode)."""
+    _load_runtime_env()
+    screens = []
+    for i in range(1, 6):
+        if _env_str("SCREEN%d_URL" % i, ""):
+            screens.append(i)
+    return screens
+
+
+def main():
     opt = parse_opt()
-    #for add on docker
-    max_url_num = get_max_url_config()
-    #max_url_num = 1
-    print("star %d url capture.."%max_url_num)
-    for i in range(0,max_url_num):
-        init_opt_by_docker_env(opt,i+1)
-        #mqtt收发服务
-        mqtt_q_recv = multiprocessing.Queue(opt.mqtt_recv_queue_len)
-        mqtt_q_send = multiprocessing.Queue(opt.mqtt_send_queue_len)
-        args = [opt,mqtt_q_recv,mqtt_q_send]
-        p = multiprocessing.Process(target=mqtt_worker, args=(args,))
+    screens = get_enabled_screens()
+    if screens:
+        targets = screens
+    elif _RUNNING_AS_ADDON:
+        print("未配置 SCREEN1_URL ~ SCREEN5_URL，退出。")
+        sys.exit(1)
+    else:
+        targets = [None]
+
+    print("start %d screen capture.." % len(targets))
+    jobs = []
+    for screen_num in targets:
+        screen_opt = copy.copy(opt)
+        if screen_num is not None:
+            init_opt_by_docker_env(screen_opt, screen_num)
+
+        # 每个屏幕使用独立 client id，避免同名客户端互相踢下线
+        screen_opt.mqtt_client_id = "%s-s%s-%d" % (
+            opt.mqtt_client_id, screen_num if screen_num is not None else 0, os.getpid())
+
+        # 控制队列只关心最新坐标；图像队列按帧缓存，少量即可，积压会被丢弃
+        q_recv = multiprocessing.Queue(maxsize=max(1, screen_opt.mqtt_recv_queue_len))
+        q_send = multiprocessing.Queue(maxsize=max(2, min(screen_opt.mqtt_send_queue_len, 4)))
+        args = [screen_opt, q_recv, q_send]
+
+        p = multiprocessing.Process(target=mqtt_worker, args=(args,), name="mqtt-%s" % screen_num)
         jobs.append(p)
         p.start()
 
-        #网页浏览器
-        args = [opt,mqtt_q_recv,mqtt_q_send]
-        p = multiprocessing.Process(target=capture_webpage, args=(args,))
+        p = multiprocessing.Process(target=capture_webpage, args=(args,), name="capture-%s" % screen_num)
         jobs.append(p)
         p.start()
 
     try:
-        # 主线程等待所有工作线程结束
-        for j in jobs:
-            j.join()
+        for job in jobs:
+            job.join()
         print("所有线程已退出，程序结束。")
     except KeyboardInterrupt:
-        # 此处作为备用，但通常 signal_handler 已处理
         pass
     finally:
+        for job in jobs:
+            if job.is_alive():
+                job.terminate()
+        for job in jobs:
+            job.join(timeout=2)
         sys.exit(0)
+
+
+if __name__ == '__main__':
+    main()

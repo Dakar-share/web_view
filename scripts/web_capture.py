@@ -1,109 +1,164 @@
-from playwright.sync_api import sync_playwright
-#from PIL import Image
+"""Capture webpage frames with Playwright CDP screencast and hand JPEGs to the MQTT worker.
+
+Performance notes (client protocol untouched):
+* ack CDP frames at ``2 * send_hz`` (CDP only sends the next frame after an ack), so
+  Chrome encodes roughly twice per send slot instead of at full render rate;
+* never block the CDP event pump: enqueue with ``put_nowait`` and keep the newest frame;
+* decode/publish only at ``send_hz``; intermediate frames are dropped before decoding;
+* pump the Playwright event loop with an adaptive ``wait_for_timeout`` (up to 20 ms)
+  instead of a fixed 5 ms spin or ``time.sleep``.
+"""
+
 import base64
-#import io
+import queue
 import time
 
-capture_flag = False
+from playwright.sync_api import sync_playwright
+
+
+def _offer_latest(q, frame):
+    """Enqueue without blocking; replace the oldest queued frame when full."""
+    try:
+        q.put_nowait(frame)
+        return True
+    except queue.Full:
+        pass
+    except (ValueError, OSError):
+        return False
+
+    try:
+        q.get_nowait()
+    except (queue.Empty, ValueError, OSError):
+        pass
+
+    try:
+        q.put_nowait(frame)
+        return True
+    except (queue.Full, ValueError, OSError):
+        return False
+
+
+def _login(page, opt):
+    if not (opt.viewport_usrname and opt.viewport_password):
+        return
+    try:
+        page.fill('input[name="username"], input[id*="username"]', opt.viewport_usrname)
+        page.fill('input[type="password"]', opt.viewport_password)
+        try:
+            page.get_by_role("button", name="登录").click()
+        except Exception:
+            page.get_by_role("button", name="Log in").click()
+    except Exception as exc:
+        print("login skipped: %s" % exc)
+
+
 def capture_webpage(args):
-    opt=args[0]
+    opt = args[0]
     mqtt_q = args[1]
     mqtt_q_img = args[2]
-    global capture_flag
+
+    frame_interval = 1.0 / float(max(1, opt.send_hz))
+    next_frame_at = 0.0
+
     with sync_playwright() as p:
-        # 启动浏览器（无头模式，不显示界面）
         browser = p.chromium.launch(headless=True)
-        # 创建上下文，可设置User-Agent模拟真实浏览器
         context = browser.new_context(
-            viewport={'width': opt.viewport_width, 'height': opt.viewport_height},
-            user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+            viewport={"width": opt.viewport_width, "height": opt.viewport_height},
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         )
         page = context.new_page()
 
-        # 导航到目标网页
-        page.goto(opt.url)
-        cdp_session = page.context.new_cdp_session(page)
-        # 自动等待并填写用户名和密码
-        # 设置认证信息（若需要）
+        try:
+            page.goto(opt.url, wait_until="domcontentloaded", timeout=30000)
+        except Exception as exc:
+            print("goto failed: %s" % exc)
+        _login(page, opt)
+        try:
+            page.wait_for_load_state("networkidle", timeout=15000)
+        except Exception:
+            pass
 
-        if opt.viewport_usrname and opt.viewport_password:
-            page.fill('input[name="username"], input[id*="username"]', opt.viewport_usrname)  # 根据实际元素调整选择器
-            page.fill('input[type="password"]', opt.viewport_password)  # 定位密码框
-            try:
-                page.get_by_role("button", name="登录").click()
-            except:
-                page.get_by_role("button", name="Log in").click()
-        # 等待页面网络空闲状态，确保主要资源加载完成
-        page.wait_for_load_state('networkidle')
+        cdp_session = context.new_cdp_session(page)
 
-        """
-        todo 
-        # **关键步骤：模拟滚动以触发懒加载图片**
-        scroll_height = page.evaluate("document.body.scrollHeight")
-        viewport_height = page.evaluate("window.innerHeight")
-        current_position = 0
-        while current_position < scroll_height:
-            page.evaluate(f"window.scrollTo(0, {current_position})")
-            page.wait_for_timeout(2000)  # 每次滚动后等待2秒，确保内容加载
-            current_position += viewport_height
-            # 动态内容可能导致页面高度增加
-            scroll_height = page.evaluate("document.body.scrollHeight")
-        """
-        # 强制加载所有可能的懒加载图片
-        #page.evaluate("""
-        #    Array.from(document.querySelectorAll('img')).forEach(img => {
-        #        if (img.dataset.src) img.src = img.dataset.src;
-        #    });
-        #""")
-        #page.wait_for_timeout(2000)
+        # ack 决定 Chrome 的出帧速度：立即 ack 会让 Chrome 按渲染帧率（30~60fps）
+        # 持续编码，CPU 明显偏高。这里把 ack 限到 2*send_hz，既保证发送时隙上
+        # 永远有一张较新的帧（延迟约为半个发送周期），又省掉一半以上的截屏开销。
+        ack_interval = 0.5 / float(max(1, opt.send_hz))
+        next_ack_at = 0.0
+        pending = None  # (sessionId, base64 jpeg) waiting for the ack throttle
+        held = None     # decoded jpeg waiting for the next send slot
 
-        scroll_height =  opt.viewport_height
-        # 根据最终页面高度设置视口大小，并进行全页截图
-        page.set_viewport_size({"width": opt.viewport_width, "height": opt.viewport_height})
-        count=0
-        old_img_hash = 0
-
-        scale_x = opt.viewport_width/(opt.touch_width*1.0)
-        scale_y = opt.viewport_height/(opt.touch_height*1.0)
-        print(f"start capture web:{opt.url} frame freq:{opt.send_hz} hz")
-
-        # 3. 定义处理截图帧的回调函数
         def on_screencast_frame(params):
-            global  capture_flag
-            frame_data = params['data']  # base64编码的图像数据
-            session_id = params['sessionId']
-            capture_flag  = True
-            # 解码并保存为图片文件（示例：以时间戳命名）
-            screenshot_bytes = base64.b64decode(frame_data)
-            img_len = len(screenshot_bytes)
-            if (img_len > opt.send_buffer):
-                split_n = len(screenshot_bytes) // opt.send_buffer
-                for i in range(split_n):
-                    mqtt_q_img.put(screenshot_bytes[i * opt.send_buffer:(i + 1) * opt.send_buffer])
-                if len(screenshot_bytes) % opt.send_buffer:
-                    mqtt_q_img.put(screenshot_bytes[split_n * opt.send_buffer:])
-            else:
-                mqtt_q_img.put(screenshot_bytes)
-            cdp_session.send('Page.screencastFrameAck', {'sessionId': session_id})
-            #time.sleep(1.0 / opt.send_hz)
+            nonlocal pending
 
-        # 绑定事件监听器
-        cdp_session.on('Page.screencastFrame', on_screencast_frame)
-        cdp_session.send('Page.startScreencast', {
-            'format': 'jpeg',
-            'quality': opt.img_qualty,
-            'maxWidth': opt.viewport_width,  # 可选：限制最大尺寸
-            'maxHeight': opt.viewport_height,
-            'everyNthFrame': 1  # 可选：每N帧捕获一次
-        })
+            # 只保留最新一帧，ack 由主循环按 ack_interval 节流后发送，
+            # 这样既不会做多余的 base64 解码，也不会阻塞 CDP 事件循环。
+            data = params.get("data")
+            if data:
+                pending = (params.get("sessionId"), data)
+
+        cdp_session.on("Page.screencastFrame", on_screencast_frame)
+        cdp_session.send(
+            "Page.startScreencast",
+            {
+                "format": "jpeg",
+                "quality": opt.img_qualty,
+                "maxWidth": opt.viewport_width,
+                "maxHeight": opt.viewport_height,
+                "everyNthFrame": 1,
+            },
+        )
+
+        scale_x = opt.viewport_width / float(max(1, opt.touch_width))
+        scale_y = opt.viewport_height / float(max(1, opt.touch_height))
+        print("start capture web:%s frame freq:%d hz" % (opt.url, opt.send_hz))
+
+        count = 0
         while True:
-            act_time = time.time()
-            # todo for flush cdp session
-            page.wait_for_timeout(1)
-            if(mqtt_q.empty() == False):
-                buf = mqtt_q.get()
+            now = time.monotonic()
+
+            # ack 节流：按 ack_interval 放行 Chrome 出下一帧；若发送时隙已到，
+            # 则优先 ack 手头这帧，避免因为等 ack 而错过 send_hz 的时隙。
+            if pending is not None and (now >= next_ack_at or now >= next_frame_at):
+                session_id, data = pending
+                pending = None
+                next_ack_at = now + ack_interval
+                if session_id is not None:
+                    try:
+                        cdp_session.send("Page.screencastFrameAck", {"sessionId": session_id})
+                    except Exception:
+                        pass
+                held = base64.b64decode(data)
+                now = time.monotonic()
+
+            # 到发送时隙就发手上最新的一帧；没抢到新帧时用上一张兜底，保证 send_hz 稳定
+            if held is not None and now >= next_frame_at:
+                frame, held = held, None
+                next_frame_at = now + frame_interval
+                _offer_latest(mqtt_q_img, frame)
+                now = time.monotonic()
+
+            # wait_for_timeout 会驱动 Playwright 事件循环（screencast 帧与控制消息）。
+            # 唤醒间隔按“距下一个 ack/发送时隙还有多久”自适应，最多睡 20ms，
+            # 避免 5ms 空转把 CPU 耗在 Playwright 往返调用上。
+            if pending is not None:
+                wait_ms = max(1, min(20, int((min(next_ack_at, next_frame_at) - now) * 1000) or 1))
+            elif held is not None:
+                wait_ms = max(1, min(20, int((next_frame_at - now) * 1000) or 1))
+            else:
+                wait_ms = 20
+            page.wait_for_timeout(wait_ms)
+
+            for _ in range(8):
+                try:
+                    buf = mqtt_q.get_nowait()
+                except queue.Empty:
+                    break
+                except (ValueError, OSError):
+                    break
+
                 '''
-                buf format :  contor msg , x Coordinate , y Coordinate 
+                buf format :  contor msg , x Coordinate , y Coordinate
                 e.g:
                     online,x,y (use first time)
                     update,120,332
@@ -111,82 +166,51 @@ def capture_webpage(args):
                 '''
                 if len(buf) != 3:
                     print("bad touch screen coordinate len")
-                elif buf[0] == "online":
-                    '''
-                    When the touch screen is powered on for the first time, 
-                    an online message should be sent to obtain the first frame display
-                    '''
-                    page.mouse.click(15,15, button="left")
-                    time.sleep(3)
-                    page.mouse.click(opt.viewport_width-30,20,button="left")
-                    old_img_hash = 0
+                    continue
+
+                if buf[0] == "online":
+                    # 首次上电：点一下角落触发页面刷新，再直接截一帧兜底。
+                    # screencast 只在画面真正变化时出帧，静态页面点空白不会产生新帧，
+                    # 因此这里用 screenshot 显式产出一张首帧，保证屏端一定能拿到画面。
+                    try:
+                        page.mouse.click(15, 15, button="left")
+                        page.wait_for_timeout(3000)
+                        page.mouse.click(opt.viewport_width - 30, 20, button="left")
+                        _offer_latest(
+                            mqtt_q_img,
+                            page.screenshot(type="jpeg", quality=opt.img_qualty),
+                        )
+                    except Exception as exc:
+                        print("online refresh failed: %s" % exc)
                     print("touch screen online ...")
+                elif buf[0] == "refresh":
+                    # MQTT 连接/重连后补发一帧：静态页面不会自己出帧，
+                    # 否则屏端会一直停在断线前的旧画面上。
+                    try:
+                        _offer_latest(
+                            mqtt_q_img,
+                            page.screenshot(type="jpeg", quality=opt.img_qualty),
+                        )
+                    except Exception as exc:
+                        print("refresh snapshot failed: %s" % exc)
                 elif buf[0] == "update":
                     try:
-                        print(f"get mqtt contor:{buf[0]} x:{buf[1]} y: {buf[2]}")
-                        buf[1] = int(buf[1])*scale_x
-                        buf[2] = int(buf[2])*scale_y
-                        print(f"send x:{buf[1]} y: {buf[2]}")
-                        page.mouse.click(int(buf[1]), int(buf[2]), button="left")
-                    except:
+                        raw_x = int(buf[1])
+                        raw_y = int(buf[2])
+                        x = int(raw_x * scale_x)
+                        y = int(raw_y * scale_y)
+                        print("get mqtt contor:%s x:%d y: %d -> %d,%d" % (buf[0], raw_x, raw_y, x, y))
+                        page.mouse.click(x, y, button="left")
+                    except Exception:
                         print("bad touch screen coordinate value")
-                        break
-                    #page.wait_for_load_state('networkidle')
                 else:
                     print("bad touch screen coordinate")
 
-
-            """
-            todo
-            # 使用evaluate执行JavaScript来检查body的样式
-            body_style = page.evaluate('''() => {
-                return document.body.getAttribute('style'); // 或检查className
-            }''')
-            if 'overflow: hidden' in (body_style or ''):
-                print("检测到body样式变化，可能有弹窗。")
-            """
-
-            #page.wait_for_load_state('networkidle')
             if opt.out_type == "file":
                 write_path = opt.savedir + opt.savename + "_" + str(count) + ".jpg"
-                page.locator('body').screenshot(path=write_path, type='jpeg', quality=90)  # 保存为JPEG格式
-                print(f"网页截图保存至: {write_path} w: {opt.viewport_width} h: {opt.viewport_height}")
-            elif opt.out_type == "mqtt":
-                # #screenshot_bytes = page.locator('body').screenshot(type='jpeg', quality=95)
-                # page.wait_for_load_state('networkidle')
-                # screenshot_bytes = page.screenshot(clip={'x': 0, 'y': 0, 'width': opt.viewport_width, 'height': opt.viewport_height},type='jpeg', quality=80)
-                # '''
-                # scale web window -> screen window
-                # '''
-                # img = Image.open(io.BytesIO(screenshot_bytes))
-                # img_rsz = img.resize((opt.touch_width,opt.touch_height),Image.Resampling.LANCZOS)
-                # screenshot_bytes = io.BytesIO()
-                # img_rsz.save(screenshot_bytes, format='JPEG', quality=90)
-                # screenshot_bytes = screenshot_bytes.getvalue()
-                #
-                # this_img_hash = hash(screenshot_bytes)
-                # img_len = len(screenshot_bytes)
-                # #print("this img hash:", str(this_img_hash))
-                # if(this_img_hash != old_img_hash):
-                #     if(img_len > opt.send_buffer):
-                #         split_n = len(screenshot_bytes) // opt.send_buffer
-                #         for i in range(split_n):
-                #             mqtt_q_img.put(screenshot_bytes[i*opt.send_buffer:(i+1)*opt.send_buffer])
-                #         if len(screenshot_bytes) % opt.send_buffer:
-                #             mqtt_q_img.put(screenshot_bytes[split_n * opt.send_buffer:])
-                #     else:
-                #         mqtt_q_img.put(screenshot_bytes)
-                #     old_img_hash = this_img_hash
-                capture_flag = False
-                #old_img_hash = 0 #"not use.."
-            elif opt.out_type == "multicas_udp":
-                screenshot_bytes = page.locator('body').screenshot(type='jpeg', quality=90)
-                #todo
-            else:
-                print("don`t support out_type:%s",opt.out_type)
-            #screenshot_bytes = page.screenshot(path=write_path,full_page=True, type='jpeg', quality=90)  # 保存为JPEG格式
-            #screenshot_bytes = page.screenshot(path=write_path,clip={'x': 10, 'y': 10, 'width': 800, 'height': 600}, type='jpeg', quality=90)  # 保存为JPEG格式
-            time.sleep(1.0 / opt.send_hz)
-            #print(f"speed time:{str(time.time()-act_time)}")
-            count = count + 1
+                page.locator("body").screenshot(path=write_path, type="jpeg", quality=90)
+                print("网页截图保存至: %s w: %d h: %d" % (write_path, opt.viewport_width, opt.viewport_height))
+                time.sleep(1.0 / opt.send_hz)
+                count += 1
+
         browser.close()

@@ -1,51 +1,179 @@
+"""MQTT worker: receive JPEG frames and publish them as protocol-compatible byte chunks.
+
+The wire format is unchanged: every frame is split into ``send_buffer`` sized
+chunks and published in order on ``mqtt_send_screen_topic`` with QoS 0, so the
+existing ESP32 client keeps working. Only the internal pipeline is optimised:
+
+* frames travel through the inter-process queue as a whole, not as N chunks;
+* the newest frame always wins, stale frames are dropped instead of queued;
+* publishes happen only while the broker link keeps up (pending-chunk backpressure);
+* bytes are published directly (no extra copy), and touch messages stay responsive.
+"""
+
+import logging
+import queue
+import socket
+
 import paho.mqtt.client as mqtt
 
-def on_connect(client, userdata, flags, rc):
-    """连接成功回调函数：订阅主题"""
-    if rc == 0:
-        print(f"连接成功，返回码 {rc}")
-    else:
-        print(f"连接失败，返回码 {rc}")
+logger = logging.getLogger("mqtt_msg")
 
 
-def on_message(client, userdata, msg):
-    """消息接收回调函数：处理订阅到的消息"""
-    mqtt_q = userdata
-    payload = msg.payload.decode("utf-8")
-    payload = payload.split(",")
-    #print(f"收到消息：主题={msg.topic}，负载={payload}，QoS={msg.qos}")
-    mqtt_q.put(payload)
+class FramePublisher:
+    def __init__(self, opt, q_recv, q_send):
+        self.opt = opt
+        self.q_recv = q_recv
+        self.q_send = q_send
 
-    # 可在此处添加消息处理逻辑（如解析数据、存储到数据库等）
+        try:
+            self.chunk_size = int(opt.send_buffer)
+        except (TypeError, ValueError):
+            self.chunk_size = 0
+        if self.chunk_size <= 0:
+            self.chunk_size = 2000
+
+        # 允许在途的最大分块数，超过说明链路跟不上，直接丢弃旧帧降低延迟。
+        # 约 2 帧的量：QoS0 没有 ACK 反馈，队列越长画面越陈旧。
+        self.max_pending = max(32, int(getattr(opt, "send_hz", 10) or 10) * 4)
+        self.pending = 0
+        self.connected = False
+        self.dropped_frames = 0
+
+        self.client = mqtt.Client(
+            mqtt.CallbackAPIVersion.VERSION1,
+            client_id=opt.mqtt_client_id,
+            clean_session=True,
+            userdata=self,
+        )
+        self.client.on_connect = self._on_connect
+        self.client.on_disconnect = self._on_disconnect
+        self.client.on_message = self._on_message
+        self.client.on_publish = self._on_publish
+
+        if opt.mqtt_usrname and opt.mqtt_password:
+            self.client.username_pw_set(opt.mqtt_usrname, opt.mqtt_password)
+
+        self.client.reconnect_delay_set(min_delay=1, max_delay=5)
+
+    # ------------------------------------------------------------------
+    # MQTT callbacks
+    # ------------------------------------------------------------------
+    def _on_connect(self, client, userdata, flags, rc):
+        self.connected = rc == 0
+        self.pending = 0
+        if not self.connected:
+            logger.warning("MQTT connect failed, rc=%s", rc)
+            return
+        # 断线重连后重新订阅，保证触摸控制不丢失
+        client.subscribe(self.opt.mqtt_recv_ctrl_topic, qos=0)
+        # 发送缓冲不能太大：QoS0 无重传，内核缓冲里的旧帧就是纯延迟。
+        # 128KB 足以覆盖常见 WiFi RTT 的带宽时延积，同时把最坏陈旧度限制在 ~1 秒。
+        try:
+            client.socket().setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 128 * 1024)
+        except (OSError, AttributeError):
+            pass
+        logger.info(
+            "MQTT connected: %s:%s, %s -> %s, chunk=%d",
+            self.opt.mqtt_broker,
+            self.opt.mqtt_port,
+            self.opt.mqtt_recv_ctrl_topic,
+            self.opt.mqtt_send_screen_topic,
+            self.chunk_size,
+        )
+        # 连接/重连成功后请求补发一帧：静态页面不会自己出帧，
+        # 否则断线期间屏端会一直停在旧画面上。
+        self._request_snapshot()
+
+    def _on_disconnect(self, client, userdata, rc):
+        self.connected = False
+        self.pending = 0
+        if rc != 0:
+            logger.warning("MQTT disconnected, rc=%s", rc)
+
+    def _on_publish(self, client, userdata, mid):
+        if self.pending > 0:
+            self.pending -= 1
+
+    def _request_snapshot(self):
+        """Ask the capture process for one explicit screenshot on (re)connect."""
+        try:
+            self.q_recv.put_nowait(["refresh", "0", "0"])
+        except queue.Full:
+            pass
+
+    def _on_message(self, client, userdata, msg):
+        try:
+            payload = msg.payload.decode("utf-8").split(",")
+        except UnicodeDecodeError:
+            return
+        # 控制队列只保留最新消息，避免点击积压
+        try:
+            self.q_recv.put_nowait(payload)
+        except queue.Full:
+            try:
+                self.q_recv.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self.q_recv.put_nowait(payload)
+            except queue.Full:
+                pass
+
+    # ------------------------------------------------------------------
+    # Frame publishing
+    # ------------------------------------------------------------------
+    def _publish_frame(self, frame):
+        topic = self.opt.mqtt_send_screen_topic
+        step = self.chunk_size
+        for offset in range(0, len(frame), step):
+            payload = frame[offset:offset + step]
+            self.pending += 1
+            info = self.client.publish(topic, payload, qos=0, retain=False)
+            if info.rc != mqtt.MQTT_ERR_SUCCESS:
+                if self.pending > 0:
+                    self.pending -= 1
+                return False
+        return True
+
+    def _take_latest_frame(self):
+        frame = self.q_send.get()
+        # 排空积压，只发布最新一帧，旧帧直接丢弃
+        while True:
+            try:
+                frame = self.q_send.get_nowait()
+            except queue.Empty:
+                break
+        return frame
+
+    def run(self):
+        try:
+            self.client.connect(self.opt.mqtt_broker, self.opt.mqtt_port, keepalive=60)
+        except Exception as exc:  # 首次连接失败时交给 loop_start 后台重连
+            logger.warning("initial MQTT connect failed, retrying in background: %s", exc)
+        self.client.loop_start()
+
+        try:
+            while True:
+                frame = self._take_latest_frame()
+                if not frame or not self.connected:
+                    continue
+                if self.pending > self.max_pending:
+                    self.dropped_frames += 1
+                    if self.dropped_frames % 100 == 1:
+                        logger.warning(
+                            "MQTT link is behind, dropped %d stale frames",
+                            self.dropped_frames,
+                        )
+                    continue
+                self._publish_frame(frame)
+        finally:
+            self.client.loop_stop()
+
 
 def mqtt_worker(args):
-    # 创建MQTT客户端实例
-    opt = args[0]
-    mqtt_q_recv = args[1]
-    mqtt_q_send = args[2]
-    # 设置回调函数
-    client = mqtt.Client(client_id=opt.mqtt_client_id, clean_session=True, userdata=mqtt_q_recv)
-    client.on_connect = on_connect
-    client.on_message = on_message
-
-    # 设置认证信息（若需要）
-    if opt.mqtt_usrname and opt.mqtt_password:
-        client.username_pw_set(opt.mqtt_usrname, opt.mqtt_password)
-
-    # 连接MQTT服务器
-    try:
-        client.connect(opt.mqtt_broker, opt.mqtt_port, keepalive=60)  # keepalive:心跳间隔（秒）
-        # 订阅主题，QoS等级（0:最多一次，1:至少一次，2:恰好一次）
-        client.subscribe(opt.mqtt_recv_ctrl_topic, qos=0)
-    except Exception as e:
-        print(f"连接服务器失败：{e}")
-        return
-    client.loop_start()  # 启动非阻塞的网络循
-    while True:
-        message = mqtt_q_send.get()
-        result = client.publish(opt.mqtt_send_screen_topic,bytearray(message), qos=0)
-        if result.rc != mqtt.MQTT_ERR_SUCCESS:
-            print("消息发布失败")
-
-    # 循环处理网络流量和回调（阻塞式，自动重连）
-    #client.loop_forever()
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+    FramePublisher(args[0], args[1], args[2]).run()
