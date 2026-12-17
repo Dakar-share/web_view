@@ -4,7 +4,7 @@
 
 - 支持平台：`aarch64`（arm64）、`amd64`（x86_64）；不支持 32 位 armv7
 - 运行依赖：MQTT Broker（推荐 Home Assistant 官方 Mosquitto add-on）
-- 镜像：`crpi-djclsl1v0hr7nb4m.cn-shenzhen.personal.cr.aliyuncs.com/dakar/web_screen:v0.9.0`
+- 镜像：`crpi-djclsl1v0hr7nb4m.cn-shenzhen.personal.cr.aliyuncs.com/dakar/web_screen:v0.9.1`
 
 ## 1. 环境要求
 

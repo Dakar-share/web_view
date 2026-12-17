@@ -6,13 +6,16 @@ existing ESP32 client keeps working. Only the internal pipeline is optimised:
 
 * frames travel through the inter-process queue as a whole, not as N chunks;
 * the newest frame always wins, stale frames are dropped instead of queued;
-* publishes happen only while the broker link keeps up (pending-chunk backpressure);
+* publishes happen only while the broker link keeps up (pending-chunk backpressure),
+  and a frame held back by the throttle is re-sent once the link recovers instead
+  of being discarded (a static page never produces a replacement frame);
 * bytes are published directly (no extra copy), and touch messages stay responsive.
 """
 
 import logging
 import queue
 import socket
+import time
 
 import paho.mqtt.client as mqtt
 
@@ -37,7 +40,7 @@ class FramePublisher:
         self.max_pending = max(32, int(getattr(opt, "send_hz", 10) or 10) * 4)
         self.pending = 0
         self.connected = False
-        self.dropped_frames = 0
+        self._last_behind_log = 0.0
 
         self.client = mqtt.Client(
             mqtt.CallbackAPIVersion.VERSION1,
@@ -135,8 +138,14 @@ class FramePublisher:
                 return False
         return True
 
-    def _take_latest_frame(self):
-        frame = self.q_send.get()
+    def _take_latest_frame(self, block=True):
+        if block:
+            frame = self.q_send.get()
+        else:
+            try:
+                frame = self.q_send.get_nowait()
+            except queue.Empty:
+                return None
         # 排空积压，只发布最新一帧，旧帧直接丢弃
         while True:
             try:
@@ -152,19 +161,35 @@ class FramePublisher:
             logger.warning("initial MQTT connect failed, retrying in background: %s", exc)
         self.client.loop_start()
 
+        # 链路拥塞时被扣下的最新帧：等 pending 回落后补发。
+        # 采集端只在画面变化时出帧，直接丢弃会让静态页面永久停在上一帧。
+        deferred = None
+
         try:
             while True:
-                frame = self._take_latest_frame()
-                if not frame or not self.connected:
+                fresh = self._take_latest_frame(block=deferred is None)
+                if fresh:
+                    deferred = fresh  # 新帧总是覆盖待补发帧
+                if deferred is None:
                     continue
+
+                if not self.connected:
+                    # 断线期间画面已陈旧，丢弃后由重连时的 snapshot 补帧
+                    deferred = None
+                    continue
+
                 if self.pending > self.max_pending:
-                    self.dropped_frames += 1
-                    if self.dropped_frames % 100 == 1:
+                    now = time.monotonic()
+                    if now - self._last_behind_log >= 5.0:
+                        self._last_behind_log = now
                         logger.warning(
-                            "MQTT link is behind, dropped %d stale frames",
-                            self.dropped_frames,
+                            "MQTT link is behind (%d chunks in flight), deferring latest frame",
+                            self.pending,
                         )
+                    time.sleep(0.01)  # 等 on_publish 回收在途额度
                     continue
+
+                frame, deferred = deferred, None
                 self._publish_frame(frame)
         finally:
             self.client.loop_stop()

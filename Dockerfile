@@ -23,8 +23,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 # fonts-wqy-zenhei covers CJK in ~15MB; fonts-noto-cjk would add ~250MB.
+# procps provides ps / kill / top for in-container debugging.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends tzdata fonts-wqy-zenhei \
+    && apt-get install -y --no-install-recommends tzdata fonts-wqy-zenhei procps \
     && ln -snf /usr/share/zoneinfo/$TZ /etc/localtime \
     && echo $TZ > /etc/timezone \
     && rm -rf /var/lib/apt/lists/*
